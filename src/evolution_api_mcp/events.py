@@ -1,0 +1,212 @@
+"""MCP Events extension (SEP-3415) on the local server: push delivery of `message.received`.
+
+`events/list` describes the one event type and `events/stream` holds a push subscription open. While a stream is open
+it reads Evolution's stored messages every few seconds and sends each new incoming message as an event frame; nothing
+polls Evolution when no stream is open. There is no replay: frames carry no cursor, so a client that reconnects starts
+from the moment it reconnects.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections import OrderedDict
+from datetime import datetime, timedelta, timezone
+from typing import Any, cast
+
+import anyio
+import mcp_types
+from mcp.server.context import ServerRequestContext
+from mcp.server.extension import Extension, MethodBinding
+from mcp.shared.exceptions import MCPError
+from mcp_types import INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST
+from mcp_types.version import MODERN_PROTOCOL_VERSIONS
+from pydantic import BaseModel, Field
+
+from evolution_api_mcp import context, messages
+from evolution_api_mcp.client import EvolutionClient
+from evolution_api_mcp.errors import ToolExecutionError
+
+logger = logging.getLogger("evolution_api_mcp.events")
+
+EXTENSION_ID = "io.modelcontextprotocol/events"
+SUBSCRIPTION_ID_KEY = "io.modelcontextprotocol/subscriptionId"
+EVENT_NAME = "message.received"
+NOT_FOUND = -32023
+FORBIDDEN = -32024
+SOURCE_POLL_SECONDS = 3.0
+SOURCE_LOOKBACK_SECONDS = 120
+SOURCE_LOOKAHEAD_SECONDS = 60
+SOURCE_PAGE_SIZE = 50
+SEEN_LIMIT = 1000
+DEFAULT_HEARTBEAT_MS = 30_000
+MIN_HEARTBEAT_MS = 1_000
+MAX_HEARTBEAT_MS = 60_000
+
+_SKIPPED_TYPES = frozenset({"reactionMessage", "protocolMessage"})
+
+EVENT_TYPE: dict[str, Any] = {
+    "name": EVENT_NAME,
+    "description": (
+        "A WhatsApp message arrived on this instance from another person or group. "
+        "The payload identifies it; read_messages or get_message reads it."
+    ),
+    "delivery": ["push"],
+    "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    "payloadSchema": {
+        "type": "object",
+        "properties": {
+            "chat_id": {"type": "string"},
+            "message_id": {"type": "string"},
+            "type": {"type": "string"},
+            "timestamp": {"type": "string"},
+            "is_group": {"type": "boolean"},
+        },
+        "required": ["chat_id", "message_id", "type", "timestamp", "is_group"],
+    },
+}
+
+
+class ListEventsParams(mcp_types.PaginatedRequestParams):
+    """Params of `events/list`."""
+
+
+class StreamEventsParams(mcp_types.RequestParams):
+    """Params of `events/stream`."""
+
+    name: str
+    arguments: dict[str, Any] | None = None
+    cursor: str | None = None
+    max_age_ms: int | None = Field(default=None, ge=0)
+    heartbeat_ms: int | None = Field(default=None, ge=1)
+
+
+class _Notification(BaseModel):
+    method: str
+    params: dict[str, Any]
+
+
+async def _read_incoming(client: EvolutionClient, identity: Any) -> list[dict]:
+    """Incoming messages stored in the recent window, oldest first."""
+    now = datetime.now(timezone.utc)
+    where = {
+        "messageTimestamp": messages.time_window(
+            now - timedelta(seconds=SOURCE_LOOKBACK_SECONDS), now + timedelta(seconds=SOURCE_LOOKAHEAD_SECONDS)
+        )
+    }
+    page = await messages.fetch_page(client, identity, where=where, page_size=SOURCE_PAGE_SIZE, page=1)
+    rows = []
+    for row in page["records"]:
+        if not isinstance(row, dict):
+            continue
+        key = row.get("key")
+        if not isinstance(key, dict) or key.get("fromMe") is True or not isinstance(key.get("id"), str):
+            continue
+        chat_id = key.get("remoteJid")
+        if not isinstance(chat_id, str) or messages.is_noise_chat(chat_id):
+            continue
+        if row.get("messageType") in _SKIPPED_TYPES:
+            continue
+        rows.append(row)
+    rows.sort(key=lambda row: messages.ts_seconds(row.get("messageTimestamp")) or 0)
+    return rows
+
+
+def _payload(row: dict) -> dict[str, Any]:
+    key = row["key"]
+    chat_id = key["remoteJid"]
+    return {
+        "chat_id": chat_id,
+        "message_id": key["id"],
+        "type": messages.normalize_type(row.get("messageType"), row.get("message")),
+        "timestamp": messages.iso(row.get("messageTimestamp")) or "",
+        "is_group": chat_id.endswith("@g.us"),
+    }
+
+
+class EventsExtension(Extension):
+    """Serves `events/list` and `events/stream` (push only) for `message.received`."""
+
+    identifier = EXTENSION_ID
+
+    def methods(self) -> list[MethodBinding]:
+        versions = frozenset(MODERN_PROTOCOL_VERSIONS)
+        return [
+            MethodBinding("events/list", ListEventsParams, self._handle_list, protocol_versions=versions),
+            MethodBinding("events/stream", StreamEventsParams, self._handle_stream, protocol_versions=versions),
+        ]
+
+    async def _handle_list(self, ctx: ServerRequestContext[Any, Any], params: ListEventsParams) -> dict[str, Any]:
+        return {"events": [EVENT_TYPE], "resultType": "complete"}
+
+    async def _handle_stream(self, ctx: ServerRequestContext[Any, Any], params: StreamEventsParams) -> None:
+        if params.name != EVENT_NAME:
+            raise MCPError(code=NOT_FOUND, message=f"Unknown event: {params.name}", data={"kind": "event"})
+        if params.arguments:
+            raise MCPError(code=INVALID_PARAMS, message=f"{EVENT_NAME} takes no arguments")
+        subscription_id = ctx.request_id
+        if subscription_id is None:
+            raise MCPError(code=INVALID_REQUEST, message="events/stream requires a request id")
+        try:
+            conn, client = await context.resolve()
+        except ToolExecutionError as exc:
+            raise MCPError(code=INTERNAL_ERROR, message=str(exc)) from None
+        if "chats" not in conn.toolsets:
+            raise MCPError(
+                code=FORBIDDEN, message="Events need the chats toolset; enable it with EVOLUTION_MCP_TOOLSETS."
+            )
+        identity = conn.identity
+        heartbeat_ms = min(max(params.heartbeat_ms or DEFAULT_HEARTBEAT_MS, MIN_HEARTBEAT_MS), MAX_HEARTBEAT_MS)
+        meta = {SUBSCRIPTION_ID_KEY: subscription_id}
+
+        seen: OrderedDict[str, None] = OrderedDict()
+
+        def remember(message_id: str) -> None:
+            seen[message_id] = None
+            while len(seen) > SEEN_LIMIT:
+                seen.popitem(last=False)
+
+        try:
+            baseline = await _read_incoming(client, identity)
+        except Exception as exc:
+            raise MCPError(code=INTERNAL_ERROR, message=f"Evolution could not be read: {exc}") from None
+        for row in baseline:
+            remember(row["key"]["id"])
+
+        last_sent = time.monotonic()
+
+        async def send(kind: str, **fields: Any) -> None:
+            nonlocal last_sent
+            note = _Notification(method=f"notifications/events/{kind}", params={**fields, "_meta": meta})
+            await ctx.session.send_notification(
+                cast("mcp_types.ServerNotification", note), related_request_id=subscription_id
+            )
+            last_sent = time.monotonic()
+
+        logger.info("events/stream %s opened", subscription_id)
+        try:
+            await send("active", truncated=False, heartbeatMs=heartbeat_ms)
+            while True:
+                await anyio.sleep(SOURCE_POLL_SECONDS)
+                try:
+                    rows = await _read_incoming(client, identity)
+                except Exception as exc:
+                    logger.warning("events/stream %s: Evolution read failed: %s", subscription_id, exc)
+                    await send(
+                        "error",
+                        error={"code": INTERNAL_ERROR, "message": "UpstreamError", "data": {"reason": str(exc)[:200]}},
+                    )
+                    rows = []
+                for row in rows:
+                    message_id = row["key"]["id"]
+                    if message_id in seen:
+                        continue
+                    payload = _payload(row)
+                    await send(
+                        "event", eventId=message_id, name=EVENT_NAME, timestamp=payload["timestamp"], data=payload
+                    )
+                    remember(message_id)
+                if time.monotonic() - last_sent >= heartbeat_ms / 1000:
+                    await send("heartbeat")
+        finally:
+            logger.info("events/stream %s ended", subscription_id)
