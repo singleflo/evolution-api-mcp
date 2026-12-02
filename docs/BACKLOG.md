@@ -39,8 +39,10 @@ Reopen when: the rejection text is in hand and a live Business instance is avail
   has `1.0.1 - Unreleased`; PyPI has 1.0.0.
 - **Unknown redirects only warn.** The security review's strongest suggestion was to hide the URL and token fields
   until the user confirms the redirect host. Not done: it adds a step for Open WebUI and Le Chat.
-- **Push-to-deploy.** The `Deploy to Coolify` workflow skips because `COOLIFY_API_TOKEN` and `COOLIFY_DEPLOY_WEBHOOK`
-  are not set; deploys are triggered by hand through the Coolify API.
+- **Tag-triggered deploy workflow.** Coolify redeploys each app when its branch is pushed (`main` → production,
+  `develop` → the development app). `Deploy to Coolify` is a separate workflow that runs only on `v*` tags and skips
+  because `COOLIFY_API_TOKEN` and `COOLIFY_DEPLOY_WEBHOOK` are not set. With Auto Deploy on it adds only a test gate
+  before a tag deploy; decide whether to set the secrets or delete the workflow.
 - **Anthropic directory.** No submission shown in this repository; needs the same live Business instance, consenting
   chat and demo video as above.
 - **`docs/INSTALL-WITH-YOUR-AGENT.md`** has no detection row for JetBrains AI Assistant, which the README documents.
