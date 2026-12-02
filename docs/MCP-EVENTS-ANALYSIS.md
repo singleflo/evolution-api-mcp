@@ -15,7 +15,7 @@ SEP-3415) a client subscribes once and is told when something happens, so an age
 without a polling loop that burns model calls. For this server the natural events are `message.received` and
 `connection.changed`; the same machinery would serve any MCP server that has an upstream to watch.
 
-### What the specification asks of a server (read in full, `ext-events` `events.mdx`, 858 lines)
+### What the specification asks of a server (`ext-events` `events.mdx`, re-read 2026-12-02: 852 lines; the first reading was 858, so the file changed)
 
 - Declare the extension under `capabilities.extensions["io.modelcontextprotocol/events"]` in the `server/discover`
   result. Protocol revision `2026-07-28` or later.
@@ -29,6 +29,17 @@ without a polling loop that burns model calls. For this server the natural event
 - Over Streamable HTTP the client sets `Mcp-Name` to the event name; a mismatch is `400` with `HeaderMismatch`.
 - Authorization at subscribe time, re-checked at delivery, `terminated` when access is revoked. Receiving an event
   grants no right to act. Payloads are untrusted data and should be minimal.
+
+- **Push (`events/stream`), re-read:** the client opens one long-lived request per subscription with
+  `{name, arguments, cursor, maxAgeMs, heartbeatMs}`; the server answers `notifications/events/active` (granted
+  heartbeat, `truncated`), then `notifications/events/event` per occurrence with a `cursor`, and MUST send
+  `notifications/events/heartbeat` (carrying the cursor; 30 s recommended, below the 60-100 s idle timeout of proxies).
+  Every frame carries the request id in `_meta["io.modelcontextprotocol/subscriptionId"]`. HTTP: a POST answered by SSE,
+  cancelled by closing the request; stdio: notifications on stdout, cancelled with `notifications/cancelled`. After a
+  drop the client reopens with its last cursor; replay is optional per event type (`cursor: null` = start from now,
+  gap unrecoverable), `truncated: true` marks a gap, and delivery is at-least-once only when the upstream is durable.
+  Needs protocol revision 2026-07-28; `Mcp-Name` must equal `params.name` on HTTP; SDKs must exempt `events/stream` from
+  any concurrent-request cap.
 
 ### What Evolution gives us (v2.3.7 source, `/Users/crotti/VSC/evolution-api`)
 
@@ -52,7 +63,13 @@ without a polling loop that burns model calls. For this server the natural event
 
 ### What the Python SDK gives us (installed `mcp` 2.2.0; latest on PyPI is 2.3.0)
 
-- No Events code in either release (searched the method names in both wheels).
+- No Events code in either `mcp` release (searched the method names in both wheels). A Python implementation exists
+  outside the SDK: `fastmcp-events` 4.2.6 (PyPI, 2026-11-25, part of FastMCP, `pip install "fastmcp[events]"`), poll and
+  push, no webhook, experimental. It is built on `mcp>=2.3` primitives (`MethodBinding`, `mcp.shared.subscriptions`,
+  `mcp.shared.inbound`) and on FastMCP's `ServerExtension`, so it is not a drop-in for our `MCPServer`; its
+  `extension.py` (532 lines) is the closest reference for the push handler. Run: a probe server and client built on it
+  delivered three events over `events/stream` on stdio and on Streamable HTTP, each at emit time (not at a poll
+  interval).
 - `MCPServer(extensions=[...])` with an `Extension` and a `MethodBinding("events/list", ...)` registers, and the
   capability appears under `extensions` (run: a probe server; I did not complete a client round trip because the
   `Client` has no raw request call). `events/*` is not a reserved spec method.
@@ -62,13 +79,35 @@ without a polling loop that burns model calls. For this server the natural event
   2026-11-06; issue 3881 asks for the full extension. The working group charter lists "Reference implementation in
   Tier-1 SDKs" with target "End April". Next core release: 2027-03-30 (roadmap, last updated 2026-11-16).
 
-### Who can consume it today (official client matrix, `modelcontextprotocol.io/extensions/client-matrix`)
+### Who can consume it today
 
-ChatGPT: webhook only, in Work chats, following the **draft** (top-level `capabilities.events`, `webhook-id` equal to
-`eventId`; the final spec forbids that). OpenCode: push (open PR). fast-agent: poll and push. Hermes and OpenClaw:
-webhook. Vercel Connect: webhook, draft. agentd: poll, push, webhook. Claude (web, Desktop, Code), Cursor and VS Code
-Copilot: no support listed. Searching the omp documentation found nothing about MCP Events. So the payoff depends on
-a client adopting it, and none of the hosts we document does yet, apart from the ChatGPT webhook path.
+Official client matrix (`modelcontextprotocol.io/extensions/client-matrix`), re-read 2026-12-02: ChatGPT webhook only,
+following the draft; OpenCode push; fast-agent poll and push; Hermes and OpenClaw webhook; Vercel Eve webhook. Claude
+(web, Desktop, Code), Cursor and VS Code Copilot: none listed. Open requests: Claude Code issue 112602 and VS Code
+issue 351590 ask for it.
+
+What each consumer does with an event (read in its own docs or PR):
+
+- **fast-agent** (`docs/mcp/events.md`): events go to an inbox that is drained into one user message before the next
+  model call; with `wake` set, an event ends the idle prompt and starts a turn. Push when the server keeps a connection,
+  poll otherwise. It drops repeated `eventId`s and reopens a dead stream (three missed heartbeats) from the last cursor.
+- **OpenCode** (PR 65271, merged 2026-11-22): push client with cursor resume, `maxAgeMs`, heartbeats, `Mcp-Param-*`
+  headers; used by automation watches. The earlier tool that woke a session (PR 63178) was closed unmerged.
+- **Claude Code**: no Events client. It has a separate, documented mechanism, **channels** (research preview): a local
+  stdio MCP server declares `capabilities.experimental["claude/channel"]` and sends `notifications/claude/channel`
+  with `content` and `meta`; the event enters the open session as a `<channel>` block and starts a turn when idle.
+  Custom channels need `--dangerously-load-development-channels`; claude.ai or Console auth is required; Team and
+  Enterprise must enable them. Sender gating is the server's job. Not supported on revision 2026-07-28 servers
+  (issue 105234).
+- **omp**: no Events client. `omp://extensions.md` documents an `mcp_notification` extension hook that receives every
+  JSON-RPC notification from a connected server, custom methods included, and `pi.sendUserMessage` / `pi.sendMessage`
+  with `triggerTurn` to start a turn. The docs' own example bridges a server's custom notification into a steer. Not
+  tested here.
+- **ChatGPT**: webhook only, so the stream is not an option there.
+
+The specification leaves the reaction to the client: "The client SDK chooses the mode and runs the loop. The model sees
+only the events that arrive", and FastMCP's docs say the same. A server that implements push does not by itself wake any
+agent.
 
 ### Options
 
@@ -98,8 +137,9 @@ stateless poll fits the privacy page as written: message contents are never stor
 
 ### Not verified
 
-A full `events/list` round trip through a client; whether the SDK's Streamable HTTP layer enforces `Mcp-Name` for
-custom methods; whether the modern HTTP path keeps a long-lived `events/stream` open in `stateless_http=True`; how
+Push over our own server: the round trip above used FastMCP's server, not ours, so whether our hosted app
+(`stateless_http=True`) keeps an `events/stream` open is untested; the SDK checks `Mcp-Name` only for core methods
+(FastMCP's docs, and its code checks it in the handler); how
 often the late-arrival gap occurs; whether ChatGPT's verifier rejects a `webhook-id` that differs from `eventId`
 (only the Vercel AI SDK receiver is known to have: vercel/ai issue 25097, closed 2026-11-25; I did not check the fix);
 the audit of the third-party `mcp-webhook-events` 0.2.0 (MIT, PyPI, 2026-10-04) as a base.
