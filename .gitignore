@@ -20,3 +20,4 @@ docs/research/
 tests/sandbox/.env
 # development-only omp config (reads the EVOLUTION_TEST_* variables from the shell)
 .omp/
+*.code-workspace
