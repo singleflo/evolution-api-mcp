@@ -9,10 +9,11 @@ from the moment it reconnects.
 from __future__ import annotations
 
 import logging
+import re
 import time
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import anyio
 import mcp_types
@@ -21,11 +22,12 @@ from mcp.server.extension import Extension, MethodBinding
 from mcp.shared.exceptions import MCPError
 from mcp_types import INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST
 from mcp_types.version import MODERN_PROTOCOL_VERSIONS
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from evolution_api_mcp import context, messages
+from evolution_api_mcp import context, directory, messages
 from evolution_api_mcp.client import EvolutionClient
 from evolution_api_mcp.context import instance_path
+from evolution_api_mcp.directory import Directory
 from evolution_api_mcp.errors import ToolExecutionError
 
 logger = logging.getLogger("evolution_api_mcp.events")
@@ -48,14 +50,58 @@ CONTACTS_REFRESH_SECONDS = 60
 
 _SKIPPED_TYPES = frozenset({"reactionMessage", "protocolMessage"})
 
+
+def _jid_key(value: str) -> str:
+    """A chat_id or international phone number as the chat_id messages carry."""
+    value = value.strip()
+    if re.fullmatch(r"\+?\d{6,15}", value):
+        return f"{value.lstrip('+')}@s.whatsapp.net"
+    if "@" in value:
+        return value
+    raise ValueError(f"{value!r} is neither a chat_id nor a phone number")
+
+
+class MessageFilter(BaseModel):
+    """Arguments of message.received; every condition must hold, empty lists mean no restriction."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    chats: list[str] = Field(
+        default_factory=list, max_length=200, description="Only these chats: chat_ids or international phone numbers."
+    )
+    kind: Literal["all", "direct", "groups"] = Field("all", description="Only one-to-one chats, only groups, or both.")
+    mentions_me: bool = Field(
+        False, description="In groups, only messages that @-mention this number; direct chats are unaffected."
+    )
+    senders_allow: list[str] = Field(
+        default_factory=list, max_length=200, description="Only messages from these senders: chat_ids or phone numbers."
+    )
+    senders_deny: list[str] = Field(
+        default_factory=list,
+        max_length=200,
+        description="Never messages from these senders: chat_ids or phone numbers.",
+    )
+    types_ignore: list[str] = Field(
+        default_factory=list,
+        max_length=20,
+        description="Message types to skip, as read_messages reports them (image, sticker, ...).",
+    )
+
+    @field_validator("chats", "senders_allow", "senders_deny")
+    @classmethod
+    def _ids(cls, values: list[str]) -> list[str]:
+        return [_jid_key(value) for value in values]
+
+
 EVENT_TYPE: dict[str, Any] = {
     "name": EVENT_NAME,
     "description": (
         "A WhatsApp message arrived on this instance from another person or group. "
-        "The payload identifies it; read_messages or get_message reads it."
+        "The payload identifies it; read_messages or get_message reads it. "
+        "The arguments narrow the stream to chosen chats, senders, chat kinds, mentions and message types."
     ),
     "delivery": ["push"],
-    "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    "inputSchema": MessageFilter.model_json_schema(),
     "payloadSchema": {
         "type": "object",
         "properties": {
@@ -138,6 +184,25 @@ def _sender_ids(row: dict) -> list[str]:
     return [value for value in (key.get(pair[0]), key.get(pair[1])) if isinstance(value, str) and value]
 
 
+def _matches(row: dict, flt: MessageFilter, names: Directory | None) -> bool:
+    """Whether a stored incoming message passes the stream's filter."""
+    key = row["key"]
+    chat_ids = {value for value in (key.get("remoteJid"), key.get("remoteJidAlt")) if isinstance(value, str)}
+    if flt.chats and chat_ids.isdisjoint(flt.chats):
+        return False
+    is_group = key["remoteJid"].endswith("@g.us")
+    if (flt.kind == "direct" and is_group) or (flt.kind == "groups" and not is_group):
+        return False
+    senders = set(_sender_ids(row))
+    if flt.senders_allow and senders.isdisjoint(flt.senders_allow):
+        return False
+    if not senders.isdisjoint(flt.senders_deny):
+        return False
+    if messages.normalize_type(row.get("messageType"), row.get("message")) in flt.types_ignore:
+        return False
+    return not (flt.mentions_me and is_group and not messages.project_message(row, names=names).get("mentions_me"))
+
+
 class _Contacts:
     """Names from Evolution's contact list (`chat/findContacts`), never the name a sender sets for itself.
 
@@ -198,8 +263,12 @@ class EventsExtension(Extension):
     async def _handle_stream(self, ctx: ServerRequestContext[Any, Any], params: StreamEventsParams) -> None:
         if params.name != EVENT_NAME:
             raise MCPError(code=NOT_FOUND, message=f"Unknown event: {params.name}", data={"kind": "event"})
-        if params.arguments:
-            raise MCPError(code=INVALID_PARAMS, message=f"{EVENT_NAME} takes no arguments")
+        try:
+            flt = MessageFilter.model_validate(params.arguments or {})
+        except ValidationError as exc:
+            raise MCPError(
+                code=INVALID_PARAMS, message=f"Invalid arguments for {EVENT_NAME}: {exc.errors()[0]['msg']}"
+            ) from None
         subscription_id = ctx.request_id
         if subscription_id is None:
             raise MCPError(code=INVALID_REQUEST, message="events/stream requires a request id")
@@ -212,6 +281,17 @@ class EventsExtension(Extension):
                 code=FORBIDDEN, message="Events need the chats toolset; enable it with EVOLUTION_MCP_TOOLSETS."
             )
         identity = conn.identity
+        names: Directory | None = None
+        if flt.mentions_me:
+            names = await directory.get(client, conn)
+            if not names.me:
+                raise MCPError(
+                    code=INVALID_PARAMS,
+                    message=(
+                        "mentions_me needs this number's own id, which Evolution did not report; "
+                        "start_pairing links the instance."
+                    ),
+                )
         heartbeat_ms = min(max(params.heartbeat_ms or DEFAULT_HEARTBEAT_MS, MIN_HEARTBEAT_MS), MAX_HEARTBEAT_MS)
         meta = {SUBSCRIPTION_ID_KEY: subscription_id}
 
@@ -255,9 +335,14 @@ class EventsExtension(Extension):
                         error={"code": INTERNAL_ERROR, "message": "UpstreamError", "data": {"reason": str(exc)[:200]}},
                     )
                     rows = []
+                if flt.mentions_me and rows:
+                    names = await directory.get(client, conn)
                 for row in rows:
                     message_id = row["key"]["id"]
                     if message_id in seen:
+                        continue
+                    if not _matches(row, flt, names):
+                        remember(message_id)
                         continue
                     payload = _payload(row)
                     payload["sender_name"] = await contacts.name_for(_sender_ids(row))
