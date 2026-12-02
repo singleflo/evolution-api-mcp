@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field
 
 from evolution_api_mcp import context, messages
 from evolution_api_mcp.client import EvolutionClient
+from evolution_api_mcp.context import instance_path
 from evolution_api_mcp.errors import ToolExecutionError
 
 logger = logging.getLogger("evolution_api_mcp.events")
@@ -42,6 +43,8 @@ SEEN_LIMIT = 1000
 DEFAULT_HEARTBEAT_MS = 30_000
 MIN_HEARTBEAT_MS = 1_000
 MAX_HEARTBEAT_MS = 60_000
+
+CONTACTS_REFRESH_SECONDS = 60
 
 _SKIPPED_TYPES = frozenset({"reactionMessage", "protocolMessage"})
 
@@ -61,8 +64,12 @@ EVENT_TYPE: dict[str, Any] = {
             "type": {"type": "string"},
             "timestamp": {"type": "string"},
             "is_group": {"type": "boolean"},
+            "sender_name": {
+                "type": ["string", "null"],
+                "description": "The sender's name in this number's WhatsApp contacts, null when not saved there.",
+            },
         },
-        "required": ["chat_id", "message_id", "type", "timestamp", "is_group"],
+        "required": ["chat_id", "message_id", "type", "timestamp", "is_group", "sender_name"],
     },
 }
 
@@ -124,6 +131,55 @@ def _payload(row: dict) -> dict[str, Any]:
     }
 
 
+def _sender_ids(row: dict) -> list[str]:
+    """The sender's ids in a message key: the participant in a group, the chat otherwise, each with its alternate."""
+    key = row["key"]
+    pair = ("participant", "participantAlt") if key["remoteJid"].endswith("@g.us") else ("remoteJid", "remoteJidAlt")
+    return [value for value in (key.get(pair[0]), key.get(pair[1])) if isinstance(value, str) and value]
+
+
+class _Contacts:
+    """Names from Evolution's contact list (`chat/findContacts`), never the name a sender sets for itself.
+
+    Loaded on the first lookup and again, at most once per `CONTACTS_REFRESH_SECONDS`, when a sender is not in it.
+    """
+
+    def __init__(self, client: EvolutionClient, identity: Any) -> None:
+        self._client = client
+        self._identity = identity
+        self._names: dict[str, str] = {}
+        self._loaded_at: float | None = None
+
+    async def _load(self) -> None:
+        self._loaded_at = time.monotonic()
+        body = await self._client.request(
+            "POST", instance_path(self._identity, "chat/findContacts"), json={"where": {}}
+        )
+        names: dict[str, str] = {}
+        for row in body if isinstance(body, list) else []:
+            chat_id = row.get("remoteJid") if isinstance(row, dict) else None
+            name = row.get("pushName") if isinstance(row, dict) else None
+            if not isinstance(chat_id, str) or not isinstance(name, str):
+                continue
+            name = name.strip()
+            # Evolution stores the jid's own digits when the contact has no name.
+            if name and name != chat_id.split("@", 1)[0]:
+                names[chat_id] = name
+        self._names = names
+
+    async def name_for(self, ids: list[str]) -> str | None:
+        found = next((self._names[i] for i in ids if i in self._names), None)
+        if found is not None or not ids:
+            return found
+        if self._loaded_at is None or time.monotonic() - self._loaded_at >= CONTACTS_REFRESH_SECONDS:
+            try:
+                await self._load()
+            except Exception as exc:
+                logger.warning("events: contact list could not be read: %s", exc)
+                return None
+        return next((self._names[i] for i in ids if i in self._names), None)
+
+
 class EventsExtension(Extension):
     """Serves `events/list` and `events/stream` (push only) for `message.received`."""
 
@@ -173,6 +229,8 @@ class EventsExtension(Extension):
         for row in baseline:
             remember(row["key"]["id"])
 
+        contacts = _Contacts(client, identity)
+
         last_sent = time.monotonic()
 
         async def send(kind: str, **fields: Any) -> None:
@@ -202,6 +260,7 @@ class EventsExtension(Extension):
                     if message_id in seen:
                         continue
                     payload = _payload(row)
+                    payload["sender_name"] = await contacts.name_for(_sender_ids(row))
                     await send(
                         "event", eventId=message_id, name=EVENT_NAME, timestamp=payload["timestamp"], data=payload
                     )
