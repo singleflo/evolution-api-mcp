@@ -3,7 +3,7 @@
 MCP server that operates ONE Evolution API v2 instance (server URL plus that instance's own token) with a per-instance
 tool surface grouped in toolsets. Two builds share one code base: the local stdio server (`evolution-api-mcp`, run with
 `uvx`) and the hosted Streamable HTTP server (`evolution-api-mcp-remote`, `remote/`), which is the store listing.
-Version 1.0.0. Creating, deleting or listing other instances on the Evolution server is out of scope by design.
+Version 1.1.0. Creating, deleting or listing other instances on the Evolution server is out of scope by design.
 
 ## Read before coding
 
@@ -62,6 +62,10 @@ Protocol check: `npx @modelcontextprotocol/inspector --cli uv run evolution-api-
   match, and only `read` also takes a unique partial one.
   Tools that act on one message take its id: `calls.stored_message` finds the row (an id shared by several chats is
   refused with their chat_ids), so `chat` is optional there, and `sending.reply_target` lets a reply omit `chat`.
+- `events.py` — the MCP Events extension (`events/list`, `events/stream` push) for `message.received`, local server
+  only (`server.build_server` registers it when `mode == "local"`). `MessageFilter` is the subscription arguments,
+  `_matches` applies them to a stored row, `_Contacts` gives `sender_name` from `chat/findContacts`. The source polls
+  `findMessages` every 3 seconds while a stream is open; no cursor, no replay. Payloads never carry message text.
 - `remote/` — the hosted server (OAuth 2.1 authorization server, consent page, tenant store, file links).
 - `assets/guide.md`, `assets/recipes.md` — served as the `evolution://guide` and `evolution://recipes` resources; they
   sit inside the package so the wheel ships them. `recipes.md` holds only call sequences verified by hand against a
