@@ -1,7 +1,7 @@
 {
   "name": "evolution-api-mcp",
   "description": "Operate one Evolution API (WhatsApp) instance: chats, history, sending, groups and settings",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": {
     "name": "Persevida SL"
   },

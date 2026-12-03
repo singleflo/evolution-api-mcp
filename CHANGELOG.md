@@ -5,7 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.0.1] - Unreleased
+## [1.1.0] - Unreleased
+
+### Added
+- **Push notifications for new messages (MCP Events, local server only).** The local server implements the MCP Events
+  extension (`io.modelcontextprotocol/events`, SEP-3415, protocol revision `2026-07-28`) for one event,
+  `message.received`, delivered over `events/stream`. The payload is `{chat_id, message_id, type, timestamp, is_group,
+  sender_name}`: no message text, and `sender_name` comes from this number's contacts, never from the name a sender
+  sets for itself. Optional arguments filter inside the server (`chats`, `kind`, `mentions_me`, `senders_allow`,
+  `senders_deny`, `types_ignore`); a malformed argument is refused with `-32602`. It needs the `chats` toolset, reads
+  Evolution every 3 seconds only while a stream is open, and has no replay. The hosted server does not offer it; the
+  README section "Push notifications (MCP Events)" explains the limits.
 
 ### Security
 - **Hardened the public client registration endpoint** (`POST /register`), which stays open as the MCP authorization
