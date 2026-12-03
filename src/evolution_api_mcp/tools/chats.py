@@ -140,10 +140,14 @@ def _is_group_jid(chat_jid: object) -> bool:
 
 def _chat_row(row: dict, names: directory.Directory) -> dict:
     chat_id = row.get("remoteJid")
-    return {
+    out = {
         "chat_id": chat_id,
         "name": row.get("pushName") or names.name_of(chat_id),
         "is_group": _is_group_jid(chat_id),
+    }
+    if not out["is_group"] and (phone := names.phone_of(chat_id)) is not None:
+        out["phone"] = phone
+    return out | {
         "unread_count": _unread(row),
         "last_activity": _iso_any(row.get("updatedAt")),
         "last_message": _preview(row.get("lastMessage")),
@@ -362,7 +366,8 @@ async def list_chats(
     Use it to find a chat_id, see which chats have unread messages or wait for a reply, or review recent activity;
     list_recent_messages shows message contents across chats, read_messages one chat's history and get_chat describes
     a single chat. Each chat has chat_id, name (from the contact and group names when Evolution gives none),
-    is_group, unread_count, last_activity and last_message (message_id, from_me, type, text cut at 200 characters,
+    is_group, phone (digits, for a person whose number is known, also behind an @lid id), unread_count, last_activity
+    and last_message (message_id, from_me, type, text cut at 200 characters,
     timestamp), or null when no message is stored. Status updates, broadcast lists and newsletters are skipped. The
     result carries has_more for paging with offset and scanned, the number of chats examined: the filters are
     applied by this tool over the newest 2000 chats. Only chats that have stored messages are listed.

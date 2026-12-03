@@ -126,6 +126,7 @@ async def test_list_chats_scans_in_pages_of_100_and_projects_rows(evo, bound):
                 "chat_id": PERSON,
                 "name": "Ana",
                 "is_group": False,
+                "phone": PERSON.split("@")[0],
                 "unread_count": 3,
                 "last_activity": "2026-09-29T21:04:05Z",
                 "last_message": {
