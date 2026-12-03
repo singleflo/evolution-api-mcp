@@ -3,7 +3,7 @@
 MCP server that operates ONE Evolution API v2 instance (server URL plus that instance's own token) with a per-instance
 tool surface grouped in toolsets. Two builds share one code base: the local stdio server (`evolution-api-mcp`, run with
 `uvx`) and the hosted Streamable HTTP server (`evolution-api-mcp-remote`, `remote/`), which is the store listing.
-Version 1.1.0. Creating, deleting or listing other instances on the Evolution server is out of scope by design.
+Version 1.1.1. Creating, deleting or listing other instances on the Evolution server is out of scope by design.
 
 ## Read before coding
 
