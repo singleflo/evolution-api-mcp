@@ -4,12 +4,13 @@ Analysis of whether and how this server could tell an agent that a message arriv
 (`io.modelcontextprotocol/events`, SEP-3415). Written 2026-12-02 as the input to a decision; kept as the record of
 what was checked. A claim marked **[inference]** was reasoned from code or docs and not run.
 
-**Status (1.1.0): implemented, narrower than option A below.** The local server serves `events/list` and
+**Status (1.1.0): implemented, narrower than option A below.** Both servers serve `events/list` and
 `events/stream` (push only, no poll, no cursor) for `message.received`, with filter arguments (`chats`, `kind`,
 `mentions_me`, `senders_allow`, `senders_deny`, `types_ignore`) applied inside the server, and a `sender_name` taken
 from Evolution's contact list, never from `pushName`. The source polls `findMessages` every 3 seconds while a stream is
-open. The hosted server does not offer it. The user-facing description and the limits are in the README section "Push
-notifications (MCP Events)"; the omp adapter is the separate `omp-whatsapp` plugin.
+open. The hosted server offers it too (2 streams per tenant, 5 s polling, reads counted, terminated on revocation).
+The user-facing description and the limits are in the README section "Push notifications (MCP Events)"; the omp
+adapter is the separate `omp-whatsapp` plugin.
 
 **Summary.** The idea is sound and the protocol is final, but the payoff depends on a client adopting it, and none of
 the hosts this project documents does yet except ChatGPT's webhook path, which follows the draft. The smallest useful

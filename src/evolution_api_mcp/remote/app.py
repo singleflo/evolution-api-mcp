@@ -493,6 +493,7 @@ def _sweep_once(store: Store) -> None:
     store.purge_unused_clients()
     for subject in store.purge_idle_tenants():
         files.purge_tenant_artifacts(subject)
+        tenant.forget(subject)
     files.purge_expired_files()
 
 

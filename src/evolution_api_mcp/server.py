@@ -79,7 +79,7 @@ def build_server(
         auth_server_provider=auth_server_provider,
         auth=auth,
         middleware=[*extra_middleware, VisibilityMiddleware()],
-        extensions=[EventsExtension()] if mode == "local" else [],
+        extensions=[EventsExtension()],
     )
     registry.register_all(server, mode=mode)
     resources.register(server)

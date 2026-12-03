@@ -205,9 +205,9 @@ look further back.
 
 ## Push notifications (MCP Events)
 
-**Local server only, since 1.1.0.** The local server implements the MCP Events extension (`io.modelcontextprotocol/events`,
+**Local and hosted server, since 1.1.0.** Both servers implement the MCP Events extension (`io.modelcontextprotocol/events`,
 SEP-3415) for one event, `message.received`: a client opens one `events/stream` request and is told about every new
-incoming message, without calling a tool in a loop. The hosted server does not offer it (see "Limits, and why" below).
+incoming message, without calling a tool in a loop. The hosted server adds a few limits (see "Limits, and why" below).
 
 What a client gets:
 
@@ -228,8 +228,9 @@ What a client gets:
   | `senders_deny` | Never messages from these senders. |
   | `types_ignore` | Message types to skip, as `read_messages` reports them (`sticker`, `image`, ...). |
 
-* **Source and timing:** while a stream is open the server reads Evolution's stored messages every 3 seconds (nothing
-  is read when no stream is open), so it needs `DATABASE_SAVE_DATA_NEW_MESSAGE=true` like the read tools. Heartbeats
+* **Source and timing:** while a stream is open the server reads Evolution's stored messages every 3 seconds locally,
+  5 hosted (nothing is read when no stream is open), so it needs `DATABASE_SAVE_DATA_NEW_MESSAGE=true` like the read
+  tools. Heartbeats
   every 30 seconds by default (`heartbeatMs`, 1 to 60 seconds). Each message is sent once per stream.
 * **No replay.** Frames carry no cursor: a client that reconnects starts from that moment, and a message that arrived
   while it was disconnected is not sent again (`read_messages` still shows it).
@@ -245,10 +246,11 @@ narrow until clients catch up:
   the agent. For omp that adapter is the `omp-whatsapp` plugin (a separate repository): per-session profiles,
   debounce, wake/queue/drop rules, and the new messages handed to the agent with the earlier turns of the chat.
   Claude Code's own mechanism, channels, is a different, experimental protocol this server does not implement.
-* **Not on the hosted server.** No hosted client consumes push streams today (ChatGPT supports only the draft's
-  webhook mode). On the hosted server every open stream would be an HTTP request held for hours through the proxy and
-  a read of that tenant's Evolution server every 3 seconds, for no client that uses it. Hosted delivery (push, or
-  webhooks for ChatGPT) is left for when a hosted client consumes events.
+* **Hosted rules.** At most 2 streams can be open at once per connection; each read of the source counts against the
+  connection's 120 reads per minute (a stream is never refused for it, but tool calls see the budget it used); a
+  revoked connection, or one removed after its idle period, ends the stream with `notifications/events/terminated`;
+  over HTTP the `Mcp-Name` header must carry the event name, or the request is refused with `-32020`. No hosted client
+  consumes push streams today, and ChatGPT's webhook delivery mode is not offered.
 * **One event type, no durability.** Only `message.received`; no `connection.changed`, no cursor resume, no
   at-least-once delivery across reconnects.
 

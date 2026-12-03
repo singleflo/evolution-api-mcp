@@ -20,17 +20,21 @@ import mcp_types
 from mcp.server.context import ServerRequestContext
 from mcp.server.extension import Extension, MethodBinding
 from mcp.shared.exceptions import MCPError
-from mcp_types import INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST
+from mcp.shared.inbound import MCP_NAME_HEADER, decode_header_value
+from mcp_types import HEADER_MISMATCH, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST
 from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from evolution_api_mcp import context, directory, messages
+from evolution_api_mcp import context, directory, messages, ratelimit, tenant
 from evolution_api_mcp.client import EvolutionClient
-from evolution_api_mcp.context import instance_path
+from evolution_api_mcp.context import Connection, instance_path
 from evolution_api_mcp.directory import Directory
 from evolution_api_mcp.errors import ToolExecutionError
 
 logger = logging.getLogger("evolution_api_mcp.events")
+
+# Open streams per hosted tenant subject, for the MAX_HOSTED_STREAMS cap.
+_open_streams: dict[str, int] = {}
 
 EXTENSION_ID = "io.modelcontextprotocol/events"
 SUBSCRIPTION_ID_KEY = "io.modelcontextprotocol/subscriptionId"
@@ -38,6 +42,8 @@ EVENT_NAME = "message.received"
 NOT_FOUND = -32023
 FORBIDDEN = -32024
 SOURCE_POLL_SECONDS = 3.0
+HOSTED_POLL_SECONDS = 5.0
+MAX_HOSTED_STREAMS = 2
 SOURCE_LOOKBACK_SECONDS = 120
 SOURCE_LOOKAHEAD_SECONDS = 60
 SOURCE_PAGE_SIZE = 50
@@ -260,7 +266,10 @@ class EventsExtension(Extension):
     async def _handle_list(self, ctx: ServerRequestContext[Any, Any], params: ListEventsParams) -> dict[str, Any]:
         return {"events": [EVENT_TYPE], "resultType": "complete"}
 
-    async def _handle_stream(self, ctx: ServerRequestContext[Any, Any], params: StreamEventsParams) -> None:
+    async def _handle_stream(self, ctx: ServerRequestContext[Any, Any], params: StreamEventsParams) -> dict[str, Any]:
+        # The SDK checks Mcp-Name only for tools, prompts and resources; the Events spec requires it here too.
+        if ctx.request is not None and decode_header_value(ctx.request.headers.get(MCP_NAME_HEADER)) != params.name:
+            raise MCPError(code=HEADER_MISMATCH, message="Mcp-Name header does not match the request's event name")
         if params.name != EVENT_NAME:
             raise MCPError(code=NOT_FOUND, message=f"Unknown event: {params.name}", data={"kind": "event"})
         try:
@@ -280,7 +289,6 @@ class EventsExtension(Extension):
             raise MCPError(
                 code=FORBIDDEN, message="Events need the chats toolset; enable it with EVOLUTION_MCP_TOOLSETS."
             )
-        identity = conn.identity
         names: Directory | None = None
         if flt.mentions_me:
             names = await directory.get(client, conn)
@@ -292,6 +300,40 @@ class EventsExtension(Extension):
                         "start_pairing links the instance."
                     ),
                 )
+        subject = conn.subject
+        if subject is not None:
+            if _open_streams.get(subject, 0) >= MAX_HOSTED_STREAMS:
+                raise MCPError(
+                    code=FORBIDDEN,
+                    message=(
+                        f"At most {MAX_HOSTED_STREAMS} event streams can be open at once on this connection. "
+                        "Close one before opening another."
+                    ),
+                )
+            _open_streams[subject] = _open_streams.get(subject, 0) + 1
+        try:
+            return await self._stream(ctx, params, flt, conn, client, names, subscription_id)
+        finally:
+            if subject is not None:
+                _open_streams[subject] -= 1
+                if not _open_streams[subject]:
+                    del _open_streams[subject]
+
+    async def _stream(
+        self,
+        ctx: ServerRequestContext[Any, Any],
+        params: StreamEventsParams,
+        flt: MessageFilter,
+        conn: Connection,
+        client: EvolutionClient,
+        names: Directory | None,
+        subscription_id: Any,
+    ) -> dict[str, Any]:
+        """Run one open stream; returns only when a hosted subject was forgotten (revoked or swept)."""
+        identity = conn.identity
+        subject = conn.subject
+        generation = tenant.generation(subject) if subject is not None else 0
+        interval = HOSTED_POLL_SECONDS if subject is not None else SOURCE_POLL_SECONDS
         heartbeat_ms = min(max(params.heartbeat_ms or DEFAULT_HEARTBEAT_MS, MIN_HEARTBEAT_MS), MAX_HEARTBEAT_MS)
         meta = {SUBSCRIPTION_ID_KEY: subscription_id}
 
@@ -302,6 +344,7 @@ class EventsExtension(Extension):
             while len(seen) > SEEN_LIMIT:
                 seen.popitem(last=False)
 
+        ratelimit.record_read(conn)
         try:
             baseline = await _read_incoming(client, identity)
         except Exception as exc:
@@ -325,7 +368,14 @@ class EventsExtension(Extension):
         try:
             await send("active", truncated=False, heartbeatMs=heartbeat_ms)
             while True:
-                await anyio.sleep(SOURCE_POLL_SECONDS)
+                await anyio.sleep(interval)
+                if subject is not None and tenant.generation(subject) != generation:
+                    await send(
+                        "terminated",
+                        error={"code": FORBIDDEN, "message": "Forbidden", "data": {"reason": "Access revoked"}},
+                    )
+                    return {"resultType": "complete", "_meta": meta}
+                ratelimit.record_read(conn)
                 try:
                     rows = await _read_incoming(client, identity)
                 except Exception as exc:
