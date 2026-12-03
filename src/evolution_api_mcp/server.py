@@ -20,6 +20,7 @@ from mcp.server.auth.settings import AuthSettings
 
 from evolution_api_mcp import __version__, context, prompts, registry, resources, tools
 from evolution_api_mcp.config import ConfigError, load_local_config
+from evolution_api_mcp.events import EventsExtension
 from evolution_api_mcp.middleware import VisibilityMiddleware
 from evolution_api_mcp.toolsets import DEFAULT_TOOLSETS, PRESETS, TOOLSET_ORDER, TOOLSETS
 
@@ -78,6 +79,7 @@ def build_server(
         auth_server_provider=auth_server_provider,
         auth=auth,
         middleware=[*extra_middleware, VisibilityMiddleware()],
+        extensions=[EventsExtension()] if mode == "local" else [],
     )
     registry.register_all(server, mode=mode)
     resources.register(server)

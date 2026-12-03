@@ -13,8 +13,9 @@ or the Evolution API project.
 ## Two ways to use it
 
 * **Local (stdio)** — `uvx evolution-api-mcp` runs on your machine and talks to any Evolution API 2.x server you can
-  reach. It supports all three Evolution integrations (`WHATSAPP-BAILEYS`, `WHATSAPP-BUSINESS`, `EVOLUTION`) and can
-  send files from your disk.
+  reach. It supports all three Evolution integrations (`WHATSAPP-BAILEYS`, `WHATSAPP-BUSINESS`, `EVOLUTION`), can
+  send files from your disk, and can push each new incoming message to a client that subscribes (see "Push
+  notifications (MCP Events)" below).
 * **Hosted** — `https://evolution-mcp.singleflo.com/mcp` is served over the internet for Claude.ai, ChatGPT and Codex:
   nothing to install, you sign in once with your Evolution URL and instance token. The public hosted server accepts
   instances whose integration is `WHATSAPP-BUSINESS` (the official WhatsApp Business Platform) or `WHATSAPP-BAILEYS`
@@ -201,6 +202,59 @@ Message history comes from Evolution's database. It holds messages only when the
 WhatsApp Business Platform instances it keeps received media only when its S3/MinIO storage is enabled. Evolution has
 no text search, so `search_messages` scans the newest 2,000 messages itself; narrow it with a chat or a time range to
 look further back.
+
+## Push notifications (MCP Events)
+
+**Local server only, since 1.1.0.** The local server implements the MCP Events extension (`io.modelcontextprotocol/events`,
+SEP-3415) for one event, `message.received`: a client opens one `events/stream` request and is told about every new
+incoming message, without calling a tool in a loop. The hosted server does not offer it (see "Limits, and why" below).
+
+What a client gets:
+
+* **Delivery: push only.** `events/list` and `events/stream`, on protocol revision `2026-07-28` or later, with the
+  `chats` toolset enabled. There is no `events/poll` and no webhook delivery.
+* **Payload:** `{chat_id, message_id, type, timestamp, is_group, sender_name}`. It never carries the message text;
+  `sender_name` is the name saved in this number's WhatsApp contacts, `null` when the sender is not saved there (never
+  the name a sender sets for itself). The client reads the text with `read_messages` or `get_message`.
+* **Filters, applied inside the server**, so excluded messages never reach the client. Every condition must hold;
+  an empty list means no restriction; a malformed or unknown argument is refused with `-32602`.
+
+  | Argument | Meaning |
+  |---|---|
+  | `chats` | Only these chats: chat_ids or international phone numbers. A number also matches a chat WhatsApp shows as `<id>@lid`. |
+  | `kind` | `all`, `direct` (one-to-one chats only) or `groups`. |
+  | `mentions_me` | In groups, only messages that @-mention this number; direct chats are unaffected. Refused when Evolution did not report this number's own id. |
+  | `senders_allow` | Only messages from these senders (phone numbers or chat_ids). |
+  | `senders_deny` | Never messages from these senders. |
+  | `types_ignore` | Message types to skip, as `read_messages` reports them (`sticker`, `image`, ...). |
+
+* **Source and timing:** while a stream is open the server reads Evolution's stored messages every 3 seconds (nothing
+  is read when no stream is open), so it needs `DATABASE_SAVE_DATA_NEW_MESSAGE=true` like the read tools. Heartbeats
+  every 30 seconds by default (`heartbeatMs`, 1 to 60 seconds). Each message is sent once per stream.
+* **No replay.** Frames carry no cursor: a client that reconnects starts from that moment, and a message that arrived
+  while it was disconnected is not sent again (`read_messages` still shows it).
+
+### Limits, and why
+
+The feature works today, but what it can do is bounded by the protocol's young adoption, and it is deliberately
+narrow until clients catch up:
+
+* **An event wakes nobody by itself.** The specification leaves the reaction to the client. As of December 2026
+  OpenCode and fast-agent consume push streams; Claude (web, Desktop, Code), Cursor, VS Code Copilot and omp have no
+  Events client. Each harness without one needs its own adapter that opens the stream and turns events into a turn of
+  the agent. For omp that adapter is the `omp-whatsapp` plugin (a separate repository): per-session profiles,
+  debounce, wake/queue/drop rules, and the new messages handed to the agent with the earlier turns of the chat.
+  Claude Code's own mechanism, channels, is a different, experimental protocol this server does not implement.
+* **Not on the hosted server.** No hosted client consumes push streams today (ChatGPT supports only the draft's
+  webhook mode). On the hosted server every open stream would be an HTTP request held for hours through the proxy and
+  a read of that tenant's Evolution server every 3 seconds, for no client that uses it. Hosted delivery (push, or
+  webhooks for ChatGPT) is left for when a hosted client consumes events.
+* **One event type, no durability.** Only `message.received`; no `connection.changed`, no cursor resume, no
+  at-least-once delivery across reconnects.
+
+Events are data written by other people. Receiving one grants no right to act: the send gate (policy, deny list,
+pacing, rate limit) is the same as for any other call. The `events` toolset is unrelated: it configures where
+Evolution itself sends its webhooks and event streams.
 
 ## What the agent may do
 
@@ -433,6 +487,9 @@ token, so launch omp from a shell that has both. `timeout` is in milliseconds an
 opencode, Cursor, Windsurf and VS Code, so an entry already written for one of those needs no second copy. `/mcp list`
 shows which file a server came from, `/mcp reload` rereads the files and `/mcp test evolution-api-mcp` checks the
 connection.
+
+This entry gives the agent the tools. omp has no MCP Events client, so it is not woken by new messages through it;
+the `omp-whatsapp` plugin does that (see "Push notifications (MCP Events)").
 
 Source: https://github.com/can1357/oh-my-pi/blob/main/docs/mcp-config.md
 
