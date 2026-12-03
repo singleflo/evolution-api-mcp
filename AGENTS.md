@@ -62,10 +62,11 @@ Protocol check: `npx @modelcontextprotocol/inspector --cli uv run evolution-api-
   match, and only `read` also takes a unique partial one.
   Tools that act on one message take its id: `calls.stored_message` finds the row (an id shared by several chats is
   refused with their chat_ids), so `chat` is optional there, and `sending.reply_target` lets a reply omit `chat`.
-- `events.py` — the MCP Events extension (`events/list`, `events/stream` push) for `message.received`, local server
-  only (`server.build_server` registers it when `mode == "local"`). `MessageFilter` is the subscription arguments,
-  `_matches` applies them to a stored row, `_Contacts` gives `sender_name` from `chat/findContacts`. The source polls
-  `findMessages` every 3 seconds while a stream is open; no cursor, no replay. Payloads never carry message text.
+- `events.py` — the MCP Events extension (`events/list`, `events/stream` push) for `message.received`, on both builds;
+  hosted adds a 2-stream cap per tenant, 5 s polling counted as reads (`ratelimit.record_read`) and termination when
+  `tenant.forget` bumps the subject's generation. `MessageFilter` is the subscription arguments, `_matches` applies
+  them to a stored row, `_Contacts` gives `sender_name` from `chat/findContacts`. The source polls `findMessages` every
+  3 seconds (5 hosted) while a stream is open; no cursor, no replay. Payloads never carry message text.
 - `remote/` — the hosted server (OAuth 2.1 authorization server, consent page, tenant store, file links).
 - `assets/guide.md`, `assets/recipes.md` — served as the `evolution://guide` and `evolution://recipes` resources; they
   sit inside the package so the wheel ships them. `recipes.md` holds only call sequences verified by hand against a
