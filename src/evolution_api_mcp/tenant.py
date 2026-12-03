@@ -91,6 +91,13 @@ def public_url() -> str:
 _clients: dict[tuple[str, str, str], EvolutionClient] = {}
 _clients_lock = threading.Lock()
 _closing: set[asyncio.Task] = set()
+# Bumped by `forget`: an open event stream that sees its subject's generation change ends itself.
+_generations: dict[str, int] = {}
+
+
+def generation(subject: str) -> int:
+    """How many times `subject` was forgotten (revoked or swept) in this process."""
+    return _generations.get(subject, 0)
 
 
 def client_for(tenant: Tenant) -> EvolutionClient:
@@ -124,6 +131,7 @@ def forget(subject: str) -> None:
 
     directory.forget(subject)
     with _clients_lock:
+        _generations[subject] = _generations.get(subject, 0) + 1
         dropped = [_clients.pop(key) for key in [key for key in _clients if key[0] == subject]]
     for client in dropped:
         try:

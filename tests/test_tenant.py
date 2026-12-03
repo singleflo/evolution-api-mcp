@@ -255,6 +255,13 @@ def test_forget_of_an_unknown_subject_is_a_no_op() -> None:
     assert tenant.client_for(make_tenant()) is kept
 
 
+def test_forget_bumps_the_subjects_generation_so_open_streams_end(monkeypatch) -> None:
+    monkeypatch.setattr(tenant, "_generations", {})
+    tenant.forget("t_gen")
+    assert tenant.generation("t_gen") == 1
+    assert tenant.generation("t_other") == 0
+
+
 def test_store_delete_tenant_also_forgets_its_live_client(tmp_path) -> None:
     pytest.importorskip("cryptography.fernet")
     from cryptography.fernet import Fernet

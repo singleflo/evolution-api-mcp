@@ -10,7 +10,7 @@ import pytest
 from mcp.client._memory import InMemoryTransport
 from mcp.shared.message import SessionMessage
 
-from evolution_api_mcp import events
+from evolution_api_mcp import events, ratelimit, tenant
 from evolution_api_mcp.server import build_server
 from tests.fakes import program_directory
 
@@ -31,8 +31,8 @@ class EventsHost:
     def __init__(self, streams):
         self.read, self.write = streams
 
-    async def request(self, method, **params):
-        message = mcp_types.JSONRPCRequest(jsonrpc="2.0", id=1, method=method, params={**params, "_meta": META})
+    async def request(self, method, id=1, **params):
+        message = mcp_types.JSONRPCRequest(jsonrpc="2.0", id=id, method=method, params={**params, "_meta": META})
         await self.write.send(SessionMessage(message))
 
     async def receive(self):
@@ -45,8 +45,12 @@ class EventsHost:
 @pytest.fixture
 async def host(evo, bound, monkeypatch):
     monkeypatch.setattr(events, "SOURCE_POLL_SECONDS", 0.001)
+    monkeypatch.setattr(events, "HOSTED_POLL_SECONDS", 0.001)
     monkeypatch.setattr(events, "MIN_HEARTBEAT_MS", 1)
     monkeypatch.setattr(events, "MAX_HEARTBEAT_MS", 5)
+    monkeypatch.setattr(events, "_open_streams", {})
+    monkeypatch.setattr(tenant, "_generations", {})
+    ratelimit.reset()
 
     @asynccontextmanager
     async def connect(**connection):
@@ -54,7 +58,19 @@ async def host(evo, bound, monkeypatch):
             async with InMemoryTransport(build_server(mode="local")) as streams:
                 yield EventsHost(streams)
 
-    return connect
+    yield connect
+    ratelimit.reset()
+
+
+HOSTED = {"mode": "hosted", "subject": "t1", "max_reads_per_minute": 120}
+
+
+async def _next_not_heartbeat(client):
+    """The next frame that is not a heartbeat (streams keep heartbeating while the test waits)."""
+    while True:
+        frame = await client.receive()
+        if frame.get("method") != "notifications/events/heartbeat":
+            return frame
 
 
 def _row(message_id):
@@ -196,3 +212,64 @@ async def test_mentions_filter_requires_instance_own_id(host, evo):
     assert reply["error"]["message"] == (
         "mentions_me needs this number's own id, which Evolution did not report; start_pairing links the instance."
     )
+
+
+async def test_hosted_stream_delivers_once_and_counts_each_source_read_against_the_tenant(host, evo):
+    baseline = _row("already-present")
+    new = _row("arrives-later")
+    polls = _polling_messages(evo, [baseline], [baseline, new])
+    evo.on("POST", "/chat/findContacts/inst", json=[{"remoteJid": CHAT, "pushName": "Saved contact"}])
+
+    async with host(**HOSTED) as client:
+        await client.request("events/stream", name="message.received", heartbeat_ms=5)
+        assert (await client.receive())["method"] == "notifications/events/active"
+        frames = await _through_heartbeats(client)
+
+    (event,) = [frame for frame in frames if frame["method"] == "notifications/events/event"]
+    assert event["params"]["eventId"] == "arrives-later"
+    assert event["params"]["data"]["sender_name"] == "Saved contact"
+    reads = len(ratelimit._windows[("t1", "read")])
+    # Each poll is recorded just before its request; the stream may be cancelled between the two.
+    assert len(polls) <= reads <= len(polls) + 1
+
+
+async def test_a_third_hosted_stream_is_forbidden_while_local_streams_are_not_capped(host, evo):
+    _polling_messages(evo, [], [])
+    async with host(**HOSTED) as client:
+        for stream_id in (1, 2):
+            await client.request("events/stream", id=stream_id, name="message.received")
+            frame = await _next_not_heartbeat(client)
+            assert frame["method"] == "notifications/events/active"
+            assert frame["params"]["_meta"] == {"io.modelcontextprotocol/subscriptionId": stream_id}
+        await client.request("events/stream", id=3, name="message.received")
+        reply = await _next_not_heartbeat(client)
+    assert reply["id"] == 3
+    assert reply["error"]["code"] == -32024
+    assert reply["error"]["message"].startswith("At most 2 event streams")
+
+    async with host() as client:
+        for stream_id in (1, 2, 3):
+            await client.request("events/stream", id=stream_id, name="message.received")
+            frame = await _next_not_heartbeat(client)
+            assert frame["method"] == "notifications/events/active"
+
+
+async def test_forgetting_the_tenant_terminates_its_open_stream(host, evo):
+    _polling_messages(evo, [], [])
+    async with host(**HOSTED) as client:
+        await client.request("events/stream", name="message.received")
+        assert (await _next_not_heartbeat(client))["method"] == "notifications/events/active"
+        tenant.forget("t1")
+        terminated = await _next_not_heartbeat(client)
+        response = await _next_not_heartbeat(client)
+
+    assert terminated["method"] == "notifications/events/terminated"
+    assert terminated["params"]["error"] == {
+        "code": -32024,
+        "message": "Forbidden",
+        "data": {"reason": "Access revoked"},
+    }
+    assert response["id"] == 1
+    assert response["result"]["resultType"] == "complete"
+    assert response["result"]["_meta"]["io.modelcontextprotocol/subscriptionId"] == 1
+    assert events._open_streams.get("t1", 0) == 0

@@ -733,6 +733,52 @@ def test_the_toolsets_ticked_at_consent_bound_the_listing(tmp_path):
     assert {specs[n].toolset for n in names} == {"chats", "instance"}
 
 
+_MODERN_META = {
+    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+    "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "1"},
+    "io.modelcontextprotocol/clientCapabilities": {},
+}
+
+
+def _modern(client: TestClient, token: str, method: str, params: dict, name: str | None = None):
+    """A 2026-07-28 request: routing headers plus the per-request `_meta` envelope."""
+    headers = _AUTH_HEADERS | {
+        "Authorization": f"Bearer {token}",
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": method,
+    }
+    if name is not None:
+        headers["Mcp-Name"] = name
+    return client.post("/mcp", headers=headers, json=_rpc_body(method, {**params, "_meta": _MODERN_META}))
+
+
+def test_the_hosted_server_lists_the_message_received_event(tmp_path):
+    settings = make_settings(tmp_path)
+    with TestClient(build_app(settings), base_url=PUBLIC_URL, follow_redirects=False) as client:
+        token = _full_token(client, settings, make_tenant("t_events"))
+        response = _modern(client, token, "events/list", {})
+    assert response.status_code == 200, response.text
+    assert [event["name"] for event in _rpc_result(response)["result"]["events"]] == ["message.received"]
+
+
+def test_an_event_stream_without_the_mcp_name_header_is_a_header_mismatch(tmp_path):
+    settings = make_settings(tmp_path)
+    with TestClient(build_app(settings), base_url=PUBLIC_URL, follow_redirects=False) as client:
+        token = _full_token(client, settings, make_tenant("t_events"))
+        response = _modern(client, token, "events/stream", {"name": "message.received"})
+    assert response.status_code == 400, response.text
+    assert _rpc_result(response)["error"]["code"] == -32020
+
+
+def test_a_hosted_event_stream_needs_the_chats_toolset(tmp_path, evolutions):
+    settings = make_settings(tmp_path)
+    connected = make_tenant("t_events", toolsets=frozenset({"contacts"}))
+    with TestClient(build_app(settings), base_url=PUBLIC_URL, follow_redirects=False) as client:
+        token = _full_token(client, settings, connected)
+        response = _modern(client, token, "events/stream", {"name": "message.received"}, name="message.received")
+    assert _rpc_result(response)["error"]["code"] == -32024
+
+
 def test_a_baileys_tenant_on_a_widened_deployment_gets_baileys_tools_but_never_the_denied_ones(tmp_path):
     settings = make_settings(tmp_path, allowed_integrations=registry.ALL)
     connected = make_tenant("t_bai", integration=registry.BAILEYS)

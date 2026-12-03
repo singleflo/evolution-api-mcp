@@ -69,3 +69,15 @@ def charge(conn: Connection, *, writes: int) -> None:
                 f"Try again in {seconds} seconds."
             )
         window.extend([now] * writes)
+
+
+def record_read(conn: Connection) -> None:
+    """Record one read on `conn` without refusing it: an event stream's poll uses the read budget tool calls see."""
+    if conn.max_reads_per_minute <= 0:
+        return
+    with _lock:
+        now = time.monotonic()
+        window = _windows.setdefault((conn.subject or "local", "read"), deque())
+        while window and now - window[0] >= WINDOW_SECONDS:
+            window.popleft()
+        window.append(now)
